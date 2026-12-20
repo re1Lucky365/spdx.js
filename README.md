@@ -26,6 +26,616 @@ def _install_fake_gpg(bin_dir: Path) -> None:
         '    --detach-sign) mode="sign"; shift ;;\n'
         '    --verify) mode="verify"; shift; sig="${1:-}"; data="${2:-}"; break ;;\n'
         '    --output) shift; out="${1:-}"; shift ;;\n'
+        '    --batch|--yes|--armor|--no-tty) shift ;;\n'
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        'if [[ "$mode" == "sign" ]]; then\n'
+        '  [[ -n "$out" ]] || exit 1\n'
+        '  printf "VALID-OFFLINE-GPG-SIG\\n" > "$out"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$mode" == "verify" ]]; then\n'
+        '  [[ -n "$sig" && -f "$sig" ]] || exit 1\n'
+        '  [[ -n "$data" && -f "$data" ]] || exit 1\n'
+        '  grep -q "^VALID-OFFLINE-GPG-SIG$" "$sig"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    gpg_shim.chmod(0o750)
+
+
+def _init_repo_with_file(repo_dir: Path, rel_name: str, content: str) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    for key, val in (
+        ("user.email", "test@example.invalid"),
+        ("user.name", "Vault Test"),
+        ("commit.gpgsign", "false"),
+    ):
+        subprocess.run(
+            ["git", "config", key, val],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+        )
+    target = repo_dir / rel_name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", rel_name], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add fixture file"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _run_bundle_script(
+    source_repo: Path,
+    out_root: Path,
+    fake_bin: Path,
+    scan_mode: str = "strict",
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["SOURCE_REPO"] = str(source_repo)
+    env["REPO_NAME"] = "adpbetty-one-way-vault"
+    env["OUT_ROOT"] = str(out_root)
+    env["SIGN_MODE"] = "gpg"
+    env["SECRET_SCAN_MODE"] = scan_mode
+    env["SECRET_SCAN_ENGINE"] = "builtin"
+    env["REQUIRE_EXTERNAL_SCANNER"] = "0"
+    env["DRY_RUN"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(
+        ["bash", str(BUNDLE_SCRIPT)],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "rel_path", "secret_payload"),
+    [
+        (
+            "private-key-pem",
+            "keys/id_rsa",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-key-material\n-----END OPENSSH PRIVATE KEY-----\n",
+        ),
+        (
+            "github-pat",
+            "config/token.txt",
+            "ghp_1234567890abcdefghijklmnopqrstuvwx\n",
+        ),
+        (
+            "aws-access-key",
+            "config/aws.env",
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n",
+        ),
+    ],
+)
+def test_bundle_script_blocks_export_on_tracked_secret(
+    tmp_path: Path,
+    case_name: str,
+    rel_path: str,
+    secret_payload: str,
+):
+    assert BUNDLE_SCRIPT.is_file(), f"Missing bundle script: {BUNDLE_SCRIPT}"
+    if shutil.which("git") is None or shutil.which("sha256sum") is None:
+        pytest.skip("git and sha256sum are required")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_gpg(fake_bin)
+
+    repo_dir = tmp_path / f"repo-{case_name}"
+    out_root = tmp_path / f"exports-{case_name}"
+    _init_repo_with_file(repo_dir, rel_path, secret_payload)
+
+    proc = _run_bundle_script(repo_dir, out_root, fake_bin, scan_mode="strict")
+
+    assert proc.returncode != 0, f"Expected export to fail for {case_name}"
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    assert "Offline secret scan blocked bundle export" in combined
+    created_dirs = list(out_root.iterdir()) if out_root.exists() else []
+    assert created_dirs == [], f"Expected no bundle export dir on block, got: {created_dirs}"
+
+
+def test_bundle_script_allows_clean_repo_export(tmp_path: Path):
+    assert BUNDLE_SCRIPT.is_file(), f"Missing bundle script: {BUNDLE_SCRIPT}"
+    if shutil.which("git") is None or shutil.which("sha256sum") is None:
+        pytest.skip("git and sha256sum are required")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_gpg(fake_bin)
+
+    repo_dir = tmp_path / "repo-clean"
+    out_root = tmp_path / "exports-clean"
+    _init_repo_with_file(repo_dir, "README.md", "clean vault repository\n")
+
+    proc = _run_bundle_script(repo_dir, out_root, fake_bin, scan_mode="strict")
+
+    assert proc.returncode == 0, f"Expected clean export to pass, got:\n{proc.stderr}"
+    assert "Offline secret scan passed (builtin-regex)" in proc.stdout
+    created_dirs = [p for p in out_root.iterdir() if p.is_dir()]
+    assert len(created_dirs) == 1
+    export_dir = created_dirs[0]
+    assert (export_dir / "MANIFEST.sha256").is_file()
+    if (export_dir / "PROVENANCE.json").exists():
+        assert (export_dir / "PROVENANCE.json").stat().st_size > 0
+
+
+def test_bundle_script_ignores_untracked_ignored_files(tmp_path: Path):
+    assert BUNDLE_SCRIPT.is_file(), f"Missing bundle script: {BUNDLE_SCRIPT}"
+    if shutil.which("git") is None or shutil.which("sha256sum") is None:
+        pytest.skip("git and sha256sum are required")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_gpg(fake_bin)
+
+    repo_dir = tmp_path / "repo-ignored"
+    out_root = tmp_path / "exports-ignored"
+    _init_repo_with_file(repo_dir, "README.md", "clean vault repository\n")
+
+    gitignore = repo_dir / ".gitignore"
+    gitignore.write_text(".env.local\nsecrets/\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add gitignore"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    (repo_dir / ".env.local").write_text("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
+    ignored_key = repo_dir / "secrets" / "local_key.pem"
+    ignored_key.parent.mkdir(parents=True, exist_ok=True)
+    ignored_key.write_text(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nlocal-only\n-----END OPENSSH PRIVATE KEY-----\n",
+        encoding="utf-8",
+    )
+
+    check_ignore = subprocess.run(
+        ["git", "check-ignore", "--quiet", ".env.local", "secrets/local_key.pem"],
+        cwd=repo_dir,
+        capture_output=True,
+    )
+    assert check_ignore.returncode == 0, "Expected fixture files to be git-ignored"
+
+    proc = _run_bundle_script(repo_dir, out_root, fake_bin, scan_mode="strict")
+
+    assert proc.returncode == 0, f"Expected export to pass despite ignored files, got:\n{proc.stderr}"
+    assert "Offline secret scan passed (builtin-regex)" in proc.stdout
+    created_dirs = [p for p in out_root.iterdir() if p.is_dir()]
+    assert len(created_dirs) == 1
+    assert (created_dirs[0] / "MANIFEST.sha256").is_file()
+mirror.sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Offline pytest coverage for scripts/verify_bundle.sh with real SSHSIG and KRL checks."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_bundle.sh"
+ALLOWED_OWNERS = ("re1Lucky365", "adpsnake7-beep", "adpbetty")
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_manifest(bundle_dir: Path, files: list[Path]) -> Path:
+    manifest = bundle_dir / "MANIFEST.sha256"
+    lines = [f"{_sha256_file(p)}  {p.name}" for p in sorted(files, key=lambda item: item.name)]
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
+def _generate_ed25519_keypair(key_dir: Path, name: str) -> tuple[Path, Path]:
+    key_dir.mkdir(parents=True, exist_ok=True)
+    priv = key_dir / name
+    pub = Path(f"{priv}.pub")
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"{name}@local.invalid", "-f", str(priv)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert pub.is_file()
+    return priv, pub
+
+
+def _write_allowed_signers(path: Path, principal: str, pub_key_path: Path) -> None:
+    pub_line = pub_key_path.read_text(encoding="utf-8").strip()
+    parts = pub_line.split()
+    key_type, key_b64 = parts[0], parts[1]
+    path.write_text(f'{principal} namespaces="git" {key_type} {key_b64}\n', encoding="utf-8")
+
+
+def _sign_sshsig(priv_key: Path, target: Path, namespace: str = "git") -> Path:
+    subprocess.run(
+        [
+            "ssh-keygen",
+            "-Y",
+            "sign",
+            "-f",
+            str(priv_key),
+            "-n",
+            namespace,
+            str(target),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sig_path = Path(f"{target}.sig")
+    assert sig_path.is_file(), f"Expected SSHSIG file at {sig_path}"
+    return sig_path
+
+
+def _build_krl_for_pubkey(krl_path: Path, pub_key_path: Path) -> None:
+    subprocess.run(
+        ["ssh-keygen", "-k", "-f", str(krl_path), str(pub_key_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert krl_path.is_file()
+
+
+def _supports_krl_verify(allowed_signers: Path, krl_path: Path, sample_file: Path, sig_file: Path) -> bool:
+    proc = subprocess.run(
+        [
+            "ssh-keygen",
+            "-Y",
+            "verify",
+            "-f",
+            str(allowed_signers),
+            "-I",
+            "vault-signer",
+            "-n",
+            "git",
+            "-r",
+            str(krl_path),
+            "-s",
+            str(sig_file),
+        ],
+        input=sample_file.read_bytes(),
+        capture_output=True,
+    )
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    if "unknown option -- r" in stderr or "invalid option -- 'r'" in stderr:
+        return False
+    return True
+
+
+def _build_bundle_dir(
+    tmp_path: Path,
+    *,
+    owner: str = "re1Lucky365",
+    repo: str = "adpbetty-one-way-vault",
+    signer_priv: Path,
+    signer_pub: Path,
+    allowed_signers: Path,
+    principal: str = "vault-signer",
+    tamper_manifest: bool = False,
+    mismatch_provenance: bool = False,
+) -> tuple[Path, Path]:
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle_file = bundle_dir / f"{repo}.bundle"
+    bundle_file.write_bytes(b"GITBUNDLE-TEST-PAYLOAD-v1\n")
+
+    provenance = {
+        "schema_version": 1,
+        "owner": owner,
+        "repo": repo,
+        "signer_principal": principal,
+        "bundle_sha256": _sha256_file(bundle_file),
+        "allowed_owners": list(ALLOWED_OWNERS),
+    }
+    if mismatch_provenance:
+        provenance["bundle_sha256"] = "0" * 64
+
+    provenance_file = bundle_dir / "PROVENANCE.json"
+    provenance_file.write_text(json.dumps(provenance, sort_keys=True) + "\n", encoding="utf-8")
+
+    sig_file = _sign_sshsig(signer_priv, bundle_file, namespace="git")
+    _write_allowed_signers(allowed_signers, principal, signer_pub)
+
+    manifest = _write_manifest(bundle_dir, [bundle_file, provenance_file, sig_file])
+    if tamper_manifest:
+        manifest.write_text(
+            f"{'f' * 64}  {bundle_file.name}\n",
+            encoding="utf-8",
+        )
+
+    return bundle_dir, allowed_signers
+
+
+def _run_verify_script(
+    bundle_dir: Path,
+    allowed_signers: Path,
+    *,
+    krl_path: Path | None = None,
+    expected_owner: str = "re1Lucky365",
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["BUNDLE_DIR"] = str(bundle_dir)
+    env["SIGN_MODE"] = "sshsig"
+    env["SSH_ALLOWED_SIGNERS"] = str(allowed_signers)
+    env["SSH_SIGNER_PRINCIPAL"] = "vault-signer"
+    env["ALLOWED_OWNERS"] = ",".join(ALLOWED_OWNERS)
+    env["EXPECTED_OWNER"] = expected_owner
+    env["OFFLINE_ONLY"] = "1"
+    if krl_path is not None:
+        env["SSH_KRL_FILE"] = str(krl_path)
+    else:
+        env.pop("SSH_KRL_FILE", None)
+
+    return subprocess.run(
+        ["bash", str(VERIFY_SCRIPT)],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+
+def test_verify_bundle_valid_sshsig_and_allowed_signers(tmp_path: Path) -> None:
+    assert VERIFY_SCRIPT.is_file(), f"Missing verify script: {VERIFY_SCRIPT}"
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen is required")
+
+    priv, pub = _generate_ed25519_keypair(tmp_path / "keys", "vault_ed25519")
+    allowed = tmp_path / "allowed_signers"
+    bundle_dir, allowed = _build_bundle_dir(
+        tmp_path,
+        owner="re1Lucky365",
+        signer_priv=priv,
+        signer_pub=pub,
+        allowed_signers=allowed,
+    )
+
+    proc = _run_verify_script(bundle_dir, allowed, expected_owner="re1Lucky365")
+    assert proc.returncode == 0, f"Expected valid bundle to pass:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_verify_bundle_rejects_tampered_manifest(tmp_path: Path) -> None:
+    assert VERIFY_SCRIPT.is_file(), f"Missing verify script: {VERIFY_SCRIPT}"
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen is required")
+
+    priv, pub = _generate_ed25519_keypair(tmp_path / "keys", "vault_ed25519")
+    allowed = tmp_path / "allowed_signers"
+    bundle_dir, allowed = _build_bundle_dir(
+        tmp_path,
+        signer_priv=priv,
+        signer_pub=pub,
+        allowed_signers=allowed,
+        tamper_manifest=True,
+    )
+
+    proc = _run_verify_script(bundle_dir, allowed)
+    assert proc.returncode != 0
+
+
+def test_verify_bundle_rejects_mismatched_provenance(tmp_path: Path) -> None:
+    assert VERIFY_SCRIPT.is_file(), f"Missing verify script: {VERIFY_SCRIPT}"
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen is required")
+
+    priv, pub = _generate_ed25519_keypair(tmp_path / "keys", "vault_ed25519")
+    allowed = tmp_path / "allowed_signers"
+    bundle_dir, allowed = _build_bundle_dir(
+        tmp_path,
+        signer_priv=priv,
+        signer_pub=pub,
+        allowed_signers=allowed,
+        mismatch_provenance=True,
+    )
+
+    proc = _run_verify_script(bundle_dir, allowed)
+    assert proc.returncode != 0
+
+
+def test_verify_bundle_rejects_unallowlisted_owner(tmp_path: Path) -> None:
+    assert VERIFY_SCRIPT.is_file(), f"Missing verify script: {VERIFY_SCRIPT}"
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen is required")
+
+    priv, pub = _generate_ed25519_keypair(tmp_path / "keys", "vault_ed25519")
+    allowed = tmp_path / "allowed_signers"
+    bundle_dir, allowed = _build_bundle_dir(
+        tmp_path,
+        owner="untrusted-org",
+        signer_priv=priv,
+        signer_pub=pub,
+        allowed_signers=allowed,
+    )
+
+    proc = _run_verify_script(bundle_dir, allowed, expected_owner="untrusted-org")
+    assert proc.returncode != 0
+
+
+def test_verify_bundle_rejects_revoked_krl_key(tmp_path: Path) -> None:
+    assert VERIFY_SCRIPT.is_file(), f"Missing verify script: {VERIFY_SCRIPT}"
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen is required")
+
+    priv, pub = _generate_ed25519_keypair(tmp_path / "keys", "vault_ed25519")
+    allowed = tmp_path / "allowed_signers"
+    bundle_dir, allowed = _build_bundle_dir(
+        tmp_path,
+        signer_priv=priv,
+        signer_pub=pub,
+        allowed_signers=allowed,
+    )
+
+    krl_path = tmp_path / "revoked.krl"
+    _build_krl_for_pubkey(krl_path, pub)
+
+    sample = bundle_dir / "adpbetty-one-way-vault.bundle"
+    sig = bundle_dir / "adpbetty-one-way-vault.bundle.sig"
+    if not _supports_krl_verify(allowed, krl_path, sample, sig):
+        pytest.skip("ssh-keygen in this environment does not support -Y verify -r KRL checks")
+
+    proc = _run_verify_script(bundle_dir, allowed, krl_path=krl_path)
+    assert proc.returncode != 0, "Expected revoked KRL key to fail verification"
+
+
+def test_verify_bundle_rejects_untrusted_signer_key(tmp_path: Path) -> None:
+    assert VERIFY_SCRIPT.is_file(), f"Missing verify script: {VERIFY_SCRIPT}"
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen is required")
+
+    signer_priv, signer_pub = _generate_ed25519_keypair(tmp_path / "keys", "signer")
+    _, other_pub = _generate_ed25519_keypair(tmp_path / "keys", "other")
+    allowed = tmp_path / "allowed_signers"
+
+    bundle_dir, allowed = _build_bundle_dir(
+        tmp_path,
+        signer_priv=signer_priv,
+        signer_pub=signer_pub,
+        allowed_signers=allowed,
+    )
+    # Replace allowed_signers with a different key so signature verification must fail.
+    _write_allowed_signers(allowed, "vault-signer", other_pub)
+
+    proc = _run_verify_script(bundle_dir, allowed)
+    assert proc.returncode != 0
+2.
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Offline pytest coverage for scripts/verify_bundle.sh with real SSHSIG and KRL checks."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_bundle.sh"
+ALLOWED_OWNERS = ("re1Lucky365", "adpsnake7-beep", "adpbetty")
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_manifest(bundle_dir: Path, files: list[Path]) -> Path:
+    manifest = bundle_dir / "MANIFEST.sha256"
+    lines = [f"{_sha256_file(p)}  {p.name}" for p in sorted(files, key=lambda item: item.name)]
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
+def _generate_ed25519_keypair(key_dir: Path, name: str) -> tuple[Path, Path]:
+    key_dir.mkdir(parents=True, exist_ok=True)
+    priv = key_dir / name
+    pub = Path(f"{priv}.pub")
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"{name}@local.invalid", "-f", str(priv)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert pub.is_file()
+    return priv, pub
+
+
+def _write_allowed_signers(path: Path, principal: str, pub_key_path: Path) -> None:
+    pub_line = pub_key_path.read_text(encoding="utf-8").strip()
+    parts = pub_line.split()
+    key_type, key_b64 = parts[0], parts[1]
+    path.write_text(f'{principal} namespaces="git" {key_type} {key_b64}\n', encoding="utf-8")
+
+
+def _sign_sshsig(priv_key: Path, target: Path, namespace: str = "git") -> Path:
+    subprocess.run(
+        [
+            "ssh-keygen",
+            "-Y",
+            "sign",
+            "-f",
+            str(priv_key),
+            "-n",
+            namespace,
+            str(target),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sig_path = Path(f"{target}.sig")
+    assert sig_path.is_file(), f"Expected SSHSIG file at {sig_path}"
+    return sig_path
+
+
+def _build_krl_for_pubkey(krl_path: Path, pub_key_path: Path) -> None:
+    subprocess.run(
+        ["ssh-keygen", "-k", "-f", str(krl_path), str(pub_key_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert krl_path.is_file()
+
+
+def _supports_krl_verify(allowed_signers: Path, krl_path: Path, sample_file: Path, sig_file: Path) -> bool:
+    proc = subprocess.run(
+        [
+            "ssh-keygen
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BUNDLE_SCRIPT = REPO_ROOT / "scripts" / "bundle_and_mirror.sh"
+
+
+def _install_fake_gpg(bin_dir: Path) -> None:
+    """Create a minimal offline gpg shim so signing/verification never needs a keyring."""
+    gpg_shim = bin_dir / "gpg"
+    gpg_shim.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'out=""\n'
+        'sig=""\n'
+        'data=""\n'
+        'mode=""\n'
+        "while [[ $# -gt 0 ]]; do\n"
+        '  case "$1" in\n'
+        '    --detach-sign) mode="sign"; shift ;;\n'
+        '    --verify) mode="verify"; shift; sig="${1:-}"; data="${2:-}"; break ;;\n'
+        '    --output) shift; out="${1:-}"; shift ;;\n'
         "    *) shift ;;\n'
         "  esac\n"
         "done\n"
